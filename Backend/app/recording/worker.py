@@ -16,16 +16,18 @@ class CameraRecordingWorker:
 
     def __init__(
         self,
-        rtsp_url: str,
+        url: str,
         output_dir: str,
         robot_id: int,
         module_id: int,
         record_type: str,
+        stream_type: str = "rtsp",   # "rtsp" | "http"
         segment_duration: int = 300,
         on_segment_complete: Optional[Callable] = None,
         on_error: Optional[Callable] = None,
     ):
-        self.rtsp_url = rtsp_url
+        self.url = url
+        self.stream_type = stream_type
         self.output_dir = output_dir
         self.robot_id = robot_id
         self.module_id = module_id
@@ -49,16 +51,28 @@ class CameraRecordingWorker:
     def stop(self):
         self._stop_event.set()
         if self._process:
+            # ffmpeg에 'q' 입력 → 현재 세그먼트의 컨테이너 트레일러까지 정상 기록 후 종료.
+            # terminate()는 마지막 세그먼트 끝부분 손실을 일으키므로 graceful을 우선 시도.
             try:
-                self._process.terminate()
-                self._process.wait(timeout=5)
+                if self._process.stdin and not self._process.stdin.closed:
+                    self._process.stdin.write(b"q\n")
+                    self._process.stdin.flush()
+            except Exception:
+                pass
+            try:
+                self._process.wait(timeout=8)
             except Exception:
                 try:
-                    self._process.kill()
+                    self._process.terminate()
+                    self._process.wait(timeout=5)
                 except Exception:
-                    pass
+                    try:
+                        self._process.kill()
+                    except Exception:
+                        pass
         if self._thread:
-            self._thread.join(timeout=10)
+            # finalize 단계에서 재인코딩이 길어질 수 있어 join 타임아웃을 넉넉히
+            self._thread.join(timeout=600)
 
     @property
     def is_alive(self) -> bool:
@@ -66,36 +80,55 @@ class CameraRecordingWorker:
 
     def _run(self):
         if _ffmpeg_available():
-            print(f"[REC] FFmpeg 모드 시작: robot={self.robot_id}, cam={self.module_id}, url={self.rtsp_url}")
+            print(f"[REC] FFmpeg 모드 시작: robot={self.robot_id}, cam={self.module_id}, "
+                  f"type={self.stream_type}, url={self.url}")
             self._run_ffmpeg()
         else:
             print(f"[REC] cv2 fallback 모드: robot={self.robot_id}, cam={self.module_id} (FFmpeg 미설치)")
             self._run_cv2()
 
     def _run_ffmpeg(self):
-        """FFmpeg subprocess로 RTSP 녹화 (MPEGTS 세그먼트 → 종료 시 MP4 변환)"""
+        """FFmpeg subprocess로 녹화.
+        - rtsp: MPEGTS 세그먼트 → 종료 시 MP4 변환
+        - http(MJPEG): Matroska 세그먼트 → 종료 시 MP4 변환
+
+        둘 다 강제 종료(SIGTERM/TerminateProcess)에도 헤더 손상 없는 컨테이너를
+        중간 포맷으로 사용한다. MP4는 종료 시 moov 아톰을 써야 재생 가능하므로
+        세그먼트 직접 생성에는 부적합.
+        """
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         self.file_prefix = f"{self.robot_id}_cam{self.module_id}_{self.record_type}_{timestamp}"
-        # MPEGTS 세그먼트로 녹화 (강제 종료에도 파일 손상 없음)
-        pattern = os.path.join(
-            self.output_dir,
-            f"{self.file_prefix}_seg%03d.ts",
-        )
 
-        cmd = [
-            "ffmpeg",
-            # RTSP 연결: TCP 전송 + 안정성 플래그
-            "-rtsp_transport", "tcp",
-            "-rtsp_flags", "prefer_tcp",
-            "-i", self.rtsp_url,
-            "-c", "copy",
-            "-f", "segment",
-            "-segment_time", str(self.segment_duration),
-            "-segment_format", "mpegts",
-            "-reset_timestamps", "1",
-            "-y",
-            pattern,
-        ]
+        if self.stream_type == "rtsp":
+            pattern = os.path.join(self.output_dir, f"{self.file_prefix}_seg%03d.ts")
+            cmd = [
+                "ffmpeg",
+                "-rtsp_transport", "tcp",
+                "-rtsp_flags", "prefer_tcp",
+                "-i", self.url,
+                "-c", "copy",
+                "-f", "segment",
+                "-segment_time", str(self.segment_duration),
+                "-segment_format", "mpegts",
+                "-reset_timestamps", "1",
+                "-y",
+                pattern,
+            ]
+        else:  # http MJPEG
+            pattern = os.path.join(self.output_dir, f"{self.file_prefix}_seg%03d.mkv")
+            cmd = [
+                "ffmpeg",
+                # MJPEG-over-HTTP 스트림에는 PTS가 없어 segment 분리가 깨짐 → 강제 생성
+                "-fflags", "+genpts",
+                "-i", self.url,
+                "-c", "copy",
+                "-f", "segment",
+                "-segment_time", str(self.segment_duration),
+                "-segment_format", "matroska",
+                "-reset_timestamps", "1",
+                "-y",
+                pattern,
+            ]
 
         retry_count = 0
         max_retries = 5
@@ -104,6 +137,7 @@ class CameraRecordingWorker:
             try:
                 self._process = subprocess.Popen(
                     cmd,
+                    stdin=subprocess.PIPE,   # stop()에서 'q' 보내 graceful 종료
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                 )
@@ -130,21 +164,24 @@ class CameraRecordingWorker:
                     pass
 
                 retry_count += 1
+                proto = self.stream_type.upper()
                 if retry_count <= max_retries:
                     wait_sec = min(3 * retry_count, 15)  # 3s, 6s, 9s, 12s, 15s
-                    print(f"[REC] RTSP 끊김 감지 (robot={self.robot_id}, cam={self.module_id}), "
+                    print(f"[REC] {proto} 끊김 감지 (robot={self.robot_id}, cam={self.module_id}), "
                           f"{retry_count}/{max_retries} 재연결 시도 ({wait_sec}초 후)...")
                     self._stop_event.wait(timeout=wait_sec)
                 else:
-                    self.error_reason = f"RTSP 연결 실패 ({max_retries}회 재시도 초과)"
+                    self.error_reason = f"{proto} 연결 실패 ({max_retries}회 재시도 초과)"
                     if "Connection refused" in stderr_out:
-                        self.error_reason = "RTSP 서버 연결 거부 (카메라 꺼짐 또는 포트 오류)"
+                        self.error_reason = f"{proto} 서버 연결 거부 (카메라/스트리머 꺼짐 또는 포트 오류)"
                     elif "No route to host" in stderr_out or "Network is unreachable" in stderr_out:
                         self.error_reason = "네트워크 도달 불가 (로봇 IP 확인 필요)"
                     elif "401" in stderr_out or "Unauthorized" in stderr_out:
-                        self.error_reason = "RTSP 인증 실패"
+                        self.error_reason = f"{proto} 인증 실패"
+                    elif "404" in stderr_out:
+                        self.error_reason = f"{proto} 경로 없음 (Path 확인 필요)"
                     elif "timed out" in stderr_out.lower():
-                        self.error_reason = "RTSP 연결 시간 초과"
+                        self.error_reason = f"{proto} 연결 시간 초과"
                     print(f"[REC] FFmpeg 최종 실패: {self.error_reason}")
 
             except Exception as e:
@@ -176,15 +213,16 @@ class CameraRecordingWorker:
         seg_idx = 0
 
         while not self._stop_event.is_set() and retry_count <= max_retries:
-            cap = cv2.VideoCapture(self.rtsp_url)
+            cap = cv2.VideoCapture(self.url)
             if not cap.isOpened():
                 retry_count += 1
+                proto = self.stream_type.upper()
                 if retry_count <= max_retries:
                     wait_sec = min(3 * retry_count, 15)
-                    print(f"[REC] cv2 RTSP 연결 실패, {retry_count}/{max_retries} 재시도 ({wait_sec}초 후)...")
+                    print(f"[REC] cv2 {proto} 연결 실패, {retry_count}/{max_retries} 재시도 ({wait_sec}초 후)...")
                     self._stop_event.wait(timeout=wait_sec)
                 else:
-                    self.error_reason = f"cv2 RTSP 연결 실패 ({max_retries}회 재시도 초과): {self.rtsp_url}"
+                    self.error_reason = f"cv2 {proto} 연결 실패 ({max_retries}회 재시도 초과): {self.url}"
                     print(f"[REC] {self.error_reason}")
                 continue
 
@@ -256,35 +294,55 @@ class CameraRecordingWorker:
             self.on_error(self.robot_id, self.module_id)
 
     def _finalize_segments(self):
-        """녹화 완료 후: TS → MP4 변환 + 썸네일 생성"""
+        """녹화 완료 후: 중간 포맷(.ts/.mkv) → MP4 변환 + 썸네일 생성"""
         if not os.path.exists(self.output_dir):
             return
 
+        # 이 워커가 만든 세그먼트만 처리 (다른 카메라/세션 파일 보호)
+        prefix = self.file_prefix or ""
+
         for fname in sorted(os.listdir(self.output_dir)):
-            if not fname.endswith(".ts"):
+            if prefix and not fname.startswith(prefix):
                 continue
-            ts_path = os.path.join(self.output_dir, fname)
-            size = os.path.getsize(ts_path) if os.path.exists(ts_path) else 0
+            if not (fname.endswith(".ts") or fname.endswith(".mkv")):
+                continue
+            src_path = os.path.join(self.output_dir, fname)
+            size = os.path.getsize(src_path) if os.path.exists(src_path) else 0
             if size == 0:
                 continue
 
-            # TS → MP4 변환 (코덱 복사, 빠름)
-            mp4_path = ts_path.rsplit(".", 1)[0] + ".mp4"
+            # → MP4 변환
+            # - .ts (RTSP H.264/HEVC): 코덱 복사, 빠름
+            # - .mkv (HTTP MJPEG): MJPEG을 MP4에 그대로 담으면 codec_tag=mp4v가 되어
+            #   브라우저가 디코드하지 못함 → H.264로 재인코딩 필수
+            mp4_path = src_path.rsplit(".", 1)[0] + ".mp4"
+            if fname.endswith(".mkv"):
+                ff_cmd = [
+                    "ffmpeg", "-i", src_path,
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                    "-pix_fmt", "yuv420p",
+                    "-movflags", "+faststart",
+                    "-y", mp4_path,
+                ]
+                ff_timeout = 600  # 재인코딩은 분 단위 소요 가능
+            else:
+                ff_cmd = ["ffmpeg", "-i", src_path, "-c", "copy", "-y", mp4_path]
+                ff_timeout = 30
             try:
                 subprocess.run(
-                    ["ffmpeg", "-i", ts_path, "-c", "copy", "-y", mp4_path],
+                    ff_cmd,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
-                    timeout=30,
+                    timeout=ff_timeout,
                 )
             except Exception as e:
-                print(f"[REC] TS→MP4 변환 실패: {e}")
+                print(f"[REC] {fname} → MP4 변환 실패: {e}")
                 continue
 
             if os.path.exists(mp4_path) and os.path.getsize(mp4_path) > 0:
-                # 변환 성공 → TS 원본 삭제
+                # 변환 성공 → 원본 삭제
                 try:
-                    os.remove(ts_path)
+                    os.remove(src_path)
                 except Exception:
                     pass
 
