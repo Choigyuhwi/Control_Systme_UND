@@ -80,6 +80,61 @@ def _update_is_working(robot_id: int, working: bool):
     except Exception as e:
         print(f"[ERR] IsWorking 업데이트 실패: {e}")
 
+
+def reconcile_is_working_on_boot() -> None:
+    """부팅 시 DB IsWorking 고착 정정.
+
+    비정상 종료(통신 두절/강제 재시작)로 정상 정지 경로를 타지 못하면
+    robot_last_status.IsWorking 이 1로 남아, 재시작 후 _check_navigating 이
+    DB 값을 읽어 로봇을 영원히 '작업중'으로 오판한다(실시간 상태 갱신과 무관하게
+    UI 가 작업중에 고착). 부팅 시 이 백엔드가 제어하는 로봇에 한해 실제 로봇의
+    NAV_STATUS 를 1회 확인하여, 물리적으로 비주행(status==0)인데 DB IsWorking==1
+    이면 0 으로 정정한다.
+
+    - 자기 로봇만 대상으로 하고 실로봇 상태로 확인하므로 멀티서버 의미
+      (다른 서버가 시작한 작업 = DB IsWorking)를 깨지 않는다.
+    - receiver 무응답/타임아웃 시에는 확인 불가이므로 그대로 둔다(보수적).
+    """
+    import json as _json
+    import socket as _socket
+    from app.robot_io.config import RECEIVER_IP, RECEIVER_PORT
+    from app.database.models import RobotLastStatus
+
+    robot_id = get_robot_id()
+    if not robot_id:
+        return
+    try:
+        sock = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
+        sock.settimeout(2.0)
+        try:
+            sock.sendto(_json.dumps({"action": "NAV_STATUS"}).encode("utf-8"),
+                        (RECEIVER_IP, RECEIVER_PORT))
+            nav = _json.loads(sock.recvfrom(4096)[0].decode("utf-8"))
+        finally:
+            sock.close()
+    except Exception as e:
+        print(f"[BOOT-RECONCILE] 실로봇 NAV_STATUS 확인 불가 — IsWorking 정정 보류: {e}")
+        return
+
+    if nav.get("status") != 0:
+        return  # 실제로 주행 중 — 정정하지 않음
+
+    db = SessionLocal()
+    try:
+        row = db.query(RobotLastStatus).filter(RobotLastStatus.RobotId == robot_id).first()
+        if row and row.IsWorking:
+            row.IsWorking = 0
+            db.commit()
+            print(f"[BOOT-RECONCILE] robot_id={robot_id} 실로봇 비주행 확인 — 고착된 IsWorking=1 → 0 정정")
+            log_event("robot", "robot_work_reconciled",
+                      "재시작 후 작업중 상태 정정 (실제 비주행 확인)",
+                      detail="비정상 종료로 남은 IsWorking=1 을 실로봇 NAV_STATUS=0 확인 후 해제",
+                      robot_id=robot_id, robot_name=get_robot_name(), business_id=get_robot_business_id())
+    except Exception as e:
+        print(f"[BOOT-RECONCILE] IsWorking 정정 실패: {e}")
+    finally:
+        db.close()
+
 def stop_navigation_internal(reason: str = "") -> bool:
     """인증 의존성 없이 호출 가능한 내부 정지 로직.
 

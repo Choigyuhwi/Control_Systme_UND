@@ -162,6 +162,14 @@ def startup_event():
     finally:
         db.close()
 
+    # 부팅 시 고착된 IsWorking(작업중) 정정 — 비정상 종료로 남은 stale 플래그가
+    # 재시작 후에도 로봇을 '작업중'으로 오판하게 하는 문제 방지.
+    try:
+        from app.navigation.send_move import reconcile_is_working_on_boot
+        reconcile_is_working_on_boot()
+    except Exception as e:
+        print(f"[BOOT-RECONCILE] 호출 실패: {e}")
+
     time.sleep(2)
     #send_init_pose()
     # FFmpeg 자동 확인/설치 + 녹화 고아 세션 정리 + 보관 정책 스레드 시작
