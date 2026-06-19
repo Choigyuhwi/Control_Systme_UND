@@ -137,6 +137,20 @@ def status_thread():
                 except Exception as e:
                     print(f"[AUTO-RETURN] check 실패: {e}")
 
+                # 전원 자동 on(부팅) 상승에지 시 init_pose 자동 주입 트리거 (ERR-07)
+                try:
+                    from app.robot_control.auto_init_pose import check_and_init_pose
+                    check_and_init_pose(rid)
+                except Exception as e:
+                    print(f"[AUTO-INITPOSE] check 실패: {e}")
+
+                # 모터/드라이버 온도 과열 감지 + 실시간 로그 (DeviceTemperature 검사)
+                try:
+                    from app.robot_control.thermal import check_and_log_thermal
+                    check_and_log_thermal(rid, device_temp)
+                except Exception as e:
+                    print(f"[THERMAL] check 실패: {e}")
+
         if not success:
             elapsed = time.time() - last_success_time
 
@@ -170,6 +184,12 @@ def status_thread():
                     _was_online[rid] = False
                     log_event("robot", "robot_offline", "로봇 오프라인",
                               robot_id=get_robot_id(), robot_name=get_robot_name(), business_id=get_robot_business_id())
+                    # 다음 온라인 복귀를 전원 on 상승에지로 잡기 위해 powered 내림 (ERR-07)
+                    try:
+                        from app.robot_control.auto_init_pose import mark_offline
+                        mark_offline(rid)
+                    except Exception as e:
+                        print(f"[AUTO-INITPOSE] mark_offline 실패: {e}")
 
         time.sleep(REQ_INTERVAL_HB)
 
@@ -185,6 +205,8 @@ NAV_MAX_RETRIES = 3        # 최대 재전송 횟수 (ever_moved=False / 255 일
 ARRIVAL_CONFIRM_COUNT = 3  # status==0 연속 N회 확인 후 도착 판정 (오판 방지)
 NEAR_SKIP_DISTANCE = 0.5   # 목표 웨이포인트까지 이 거리(m) 이내면 이미 도착으로 간주
 RECEIVER_UNRESPONSIVE_THRESHOLD = 30  # NAV_STATUS 연속 N회 타임아웃 시 receiver 응답 불능 로그(1회)
+RECEIVER_LOST_RESEND_SEC = 8.0   # 통신 두절 후 복구되면, 이 시간 이상 끊겼던 경우 현재 WP 자동 재전송
+RECEIVER_LOST_STOP_SEC = 60.0    # 통신 두절이 이 시간 이상 지속되면 자율주행 안전 정지 + 사용자 알림
 
 
 def nav_thread():
@@ -204,11 +226,14 @@ def nav_thread():
     last_stand_sent = 0     # 마지막 STAND 전송 시간
     retry_count = 0
     consecutive_timeouts = 0  # NAV_STATUS UDP 타임아웃 연속 횟수 (연결 끊김 감지)
+    comm_lost_since = 0.0     # 통신 두절(타임아웃/송신실패) 시작 시각 (0=정상 수신 중)
+    recv_lost_alerted = False  # 통신 두절 안전 정지 알림을 이번 두절 구간에서 이미 발생시켰는가
 
     print(f"[LISTEN] 네비 Listener 시작 (via receiver.py {RECEIVER_IP}:{RECEIVER_PORT})")
 
     while True:
         arrived = False
+        comm_failed = False   # 이번 사이클에서 NAV_STATUS 통신(송신/수신)이 실패했는가
 
         # ── 리셋 신호 감지 (새 주행 시작 / 정지 / 다음 WP 전송 시) ──
         reset, is_full = check_and_clear_reset_flag()
@@ -220,6 +245,9 @@ def nav_thread():
             last_stand_sent = 0
             if is_full:
                 retry_count = 0
+                # 새 주행/정지 시 통신 두절 추적도 초기화 (다음 두절 때 다시 알림 가능하도록)
+                comm_lost_since = 0.0
+                recv_lost_alerted = False
             print(f"[NAV] 상태 리셋 (last_status=None, full={is_full})")
 
         # ── 상태 기반 도착 감지 ──
@@ -234,12 +262,23 @@ def nav_thread():
             nav = json.loads(data.decode("utf-8"))
 
             # 연결 복구 직후: 끊김 구간의 stale 상태를 도착 판정에 쓰지 않도록 카운터 리셋
-            if consecutive_timeouts > 0 and is_nav_active():
-                print(f"[NAV] 연결 복구 — 도착 판정 상태 리셋 (타임아웃 {consecutive_timeouts}회 후)")
+            if comm_lost_since > 0 and is_nav_active():
+                lost_dur = time.time() - comm_lost_since
+                print(f"[NAV] 통신 복구 — 도착 판정 상태 리셋 (두절 {lost_dur:.0f}s 후)")
                 ever_moved = False
                 zero_count = 0
                 last_status = None
+                # 두절이 길었으면 그 사이 로봇이 명령을 잃었을 수 있으므로 현재 WP 재전송하여 주행 재개
+                if lost_dur >= RECEIVER_LOST_RESEND_SEC and retry_count < NAV_MAX_RETRIES:
+                    retry_count += 1
+                    print(f"[NAV] 통신 복구 후 현재 WP 재전송 ({retry_count}/{NAV_MAX_RETRIES})")
+                    try:
+                        navigation_resend_current()
+                    except Exception as e:
+                        print(f"[ERR] 복구 재전송 실패: {e}")
             consecutive_timeouts = 0
+            comm_lost_since = 0.0
+            recv_lost_alerted = False
 
             status = nav.get("status")
             nav_ts = nav.get("timestamp", 0)
@@ -404,6 +443,7 @@ def nav_thread():
                 last_status = status
 
         except socket.timeout:
+            comm_failed = True
             consecutive_timeouts += 1
             if is_nav_active():
                 print(f"[NAV DEBUG] NAV_STATUS 응답 타임아웃 ({consecutive_timeouts}회)")
@@ -414,6 +454,7 @@ def nav_thread():
                           detail=f"NOS({RECEIVER_IP}:{RECEIVER_PORT}) receiver.py 점검 필요",
                           robot_id=get_robot_id(), robot_name=get_robot_name(), business_id=get_robot_business_id())
         except Exception as e:
+            comm_failed = True
             print("[ERR NAV]", e)
             from app.navigation.send_move import current_wp_index as err_wp_idx, waypoints_list as err_wp_list
             err_route = " → ".join(wp.get("name", f"WP{i+1}") for i, wp in enumerate(err_wp_list)) if err_wp_list else ""
@@ -427,6 +468,35 @@ def nav_thread():
             if sock:
                 try: sock.close()
                 except: pass
+
+        # ── 통신 두절 지속 감지 (수신 성공/실패와 무관하게 경과 시간 기반) ──
+        # 정상 수신 분기의 hang/재전송 로직은 "응답을 받아야만" 동작하므로,
+        # receiver/네트워크 두절로 응답 자체가 끊기면 도착 판정이 영원히 불가능해
+        # 자율주행이 무한 대기 상태로 멈춘다. 이를 경과 시간으로 직접 판정해 복구/정지한다.
+        if comm_failed:
+            if comm_lost_since == 0.0:
+                comm_lost_since = time.time()
+            lost_dur = time.time() - comm_lost_since
+            if (is_nav_active() and not recv_lost_alerted
+                    and lost_dur >= RECEIVER_LOST_STOP_SEC):
+                recv_lost_alerted = True
+                from app.navigation.send_move import (
+                    current_wp_index as lost_wp_idx, waypoints_list as lost_wp_list,
+                    stop_navigation_internal,
+                )
+                wp_total = len(lost_wp_list)
+                print(f"[ALARM] 로봇 통신 두절 {lost_dur:.0f}s 지속 — 자율주행 안전 정지 (WP{lost_wp_idx}/{wp_total})")
+                # 사용자 화면 알림 발생 (nav_comm_lost → ALERT_TRIGGER_RULES 등록됨)
+                log_event("error", "nav_comm_lost",
+                          "로봇 통신 두절로 자율주행이 정지되었습니다",
+                          detail=f"NOS({RECEIVER_IP}:{RECEIVER_PORT}) 무응답 {lost_dur:.0f}s 지속\n"
+                                 f"중단 지점: WP{lost_wp_idx}/{wp_total} — 통신 복구 후 작업을 다시 시작하세요.",
+                          robot_id=get_robot_id(), robot_name=get_robot_name(), business_id=get_robot_business_id())
+                # 무한 대기 방지: 주행 상태를 정리하고 로봇에 정지/취소 전송
+                try:
+                    stop_navigation_internal("통신 두절 안전 정지")
+                except Exception as e:
+                    print(f"[ERR] 통신 두절 안전 정지 실패: {e}")
 
         if arrived and is_nav_active():
             rid = runtime.get_robot_id_by_ip(ROBOT_IP)

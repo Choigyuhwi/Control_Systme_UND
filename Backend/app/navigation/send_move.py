@@ -80,8 +80,13 @@ def _update_is_working(robot_id: int, working: bool):
     except Exception as e:
         print(f"[ERR] IsWorking 업데이트 실패: {e}")
 
-@move.post("/stopmove")
-def stop_navigation(current_user: UserInfo = Depends(get_current_user)):
+def stop_navigation_internal(reason: str = "") -> bool:
+    """인증 의존성 없이 호출 가능한 내부 정지 로직.
+
+    nav_thread(폴링 스레드)의 통신 두절 자동 정지 등 서버 내부에서
+    사용자 요청 없이 주행을 안전 정지해야 할 때 사용한다.
+    반환값: 정지 시점에 실제로 주행 중이었는지 여부.
+    """
     global is_navigating, current_wp_index, nav_loop_remaining, nav_loop_total, nav_loop_count, nav_loop_infinite, charge_on_arrival, auto_return_to_charge
     was_active = is_navigating
     is_navigating = False
@@ -107,7 +112,7 @@ def stop_navigation(current_user: UserInfo = Depends(get_current_user)):
     try:
         from app.scheduler.loop import cancel_active_schedule, get_active_schedule_id
         if get_active_schedule_id() is not None:
-            cancel_active_schedule("작업 정지")
+            cancel_active_schedule(reason or "작업 정지")
     except Exception as e:
         print(f"[WARN] 스케줄 취소 실패: {e}")
 
@@ -117,7 +122,13 @@ def stop_navigation(current_user: UserInfo = Depends(get_current_user)):
     except Exception as e:
         print(f"[WARN] 녹화 정지 실패: {e}")
 
-    print(f"🛑 NAV STOP (was_active={was_active})")
+    print(f"🛑 NAV STOP (was_active={was_active}, reason={reason or '사용자 요청'})")
+    return was_active
+
+
+@move.post("/stopmove")
+def stop_navigation(current_user: UserInfo = Depends(get_current_user)):
+    was_active = stop_navigation_internal("사용자 정지")
     return {
         "status": "ok",
         "was_active": was_active,

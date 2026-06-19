@@ -26,6 +26,7 @@ ALERT_TRIGGER_RULES = {
     "robot_connection_error":  ("Robot", "error"),
     "rtsp_error":              ("Robot", "error"),
     "nav_error":               ("Schedule", "error"),
+    "nav_comm_lost":           ("Robot", "error"),  # 통신 두절로 자율주행 안전 정지 (사용자 알림)
     "remote_send_error":       ("Robot", "error"),
     "robot_error_code":        ("Robot", "error"),
     "thermal_temp_high":       ("Robot", "event"),  # 열화상에서 고온 객체 감지 (45°C+)
@@ -50,6 +51,7 @@ ACTION_TITLES = {
     "nav_arrival":             "웨이포인트 도착",
     "nav_complete":            "네비게이션 완료",
     "nav_error":               "네비게이션 오류",
+    "nav_comm_lost":           "로봇 통신 두절 — 자율주행 정지",
     "nav_loop":                "네비게이션 반복",
     "place_move_start":        "장소 이동",
     "path_move_start":         "경로 이동",
