@@ -5,6 +5,7 @@ ASDU 프로토콜로 로봇에 직접 요청하지 않는다.
 """
 
 import json
+import os
 import socket
 import threading
 import time
@@ -22,15 +23,44 @@ from app.robot_io.config import (
 
 
 # ─────────────────────────────────────────────────────────
+# 관측성 · 수명주기 (C-8 / M-9)
+# ─────────────────────────────────────────────────────────
+# NAV 디버그 로깅 토글(C-8): 주행 중 매 폴링(1s)마다 출력되던 [NAV DEBUG] 로그를
+# 환경변수 NAV_DEBUG=1 일 때만 남긴다. 평상시 IO/로그 용량을 줄인다.
+NAV_DEBUG = os.environ.get("NAV_DEBUG", "0").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _navdbg(msg: str) -> None:
+    if NAV_DEBUG:
+        print(msg)
+
+
+# 폴링 스레드 종료 신호(M-9): 서버 shutdown 시 set 되어 각 루프가 빠져나간다.
+# (데몬 스레드라 프로세스 종료 시 강제 회수되긴 하나, --reload/재구성 시
+#  좀비 루프가 남지 않도록 명시적 종료 경로를 둔다.)
+_shutdown = threading.Event()
+
+
+def stop_polling_threads() -> None:
+    """폴링 데몬 스레드 3개에 종료를 요청한다(main shutdown 훅에서 호출)."""
+    _shutdown.set()
+
+
+# ─────────────────────────────────────────────────────────
 # 위치 스레드
 # ─────────────────────────────────────────────────────────
 def position_thread():
     print(f"[LISTEN] 위치 Listener 시작 (via receiver.py {RECEIVER_IP}:{RECEIVER_PORT})")
 
-    while True:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.settimeout(2.0)
+    # 소켓 재사용(M-6): 매 폴링마다 UDP 소켓을 생성/파기하던 비효율을 제거한다.
+    # 타임아웃은 정상 상황이므로 소켓을 유지하고, 그 외 예외에서만 재생성한다.
+    sock = None
+    while not _shutdown.is_set():
         try:
+            if sock is None:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                sock.settimeout(2.0)
+
             msg = json.dumps({"action": "POSITION"}).encode("utf-8")
             sock.sendto(msg, (RECEIVER_IP, RECEIVER_PORT))
 
@@ -49,10 +79,21 @@ def position_thread():
             log_event("error", "position_recv_error", "로봇 위치 수신 실패",
                       error_json=str(e),
                       robot_id=get_robot_id(), robot_name=get_robot_name(), business_id=get_robot_business_id())
-        finally:
-            sock.close()
+            # 소켓이 손상됐을 수 있으니 닫고 다음 루프에서 재생성한다.
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+                sock = None
 
         time.sleep(REQ_INTERVAL_POS)
+
+    if sock is not None:
+        try:
+            sock.close()
+        except Exception:
+            pass
 
 
 # ─────────────────────────────────────────────────────────
@@ -65,22 +106,18 @@ UNSTABLE_ALARM_AFTER_SEC = 15.0   # 15초 이상 끊김 → 불안정 알람 (1�
 OFFLINE_AFTER_SEC = 20.0          # 20초 이상 끊김 → 오프라인 확정
 
 
-def _try_status_once() -> dict | None:
-    """STATUS 요청 1회 시도. 성공 시 응답 dict, 실패 시 None."""
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.settimeout(1.0)
+def _try_status_once(sock: socket.socket) -> dict | None:
+    """STATUS 요청 1회 시도(소켓 재사용, M-6). 성공 시 응답 dict, 타임아웃 시 None.
+
+    타임아웃 외 예외는 소켓 손상 가능성이 있으므로 호출자가 재생성하도록 전파한다.
+    """
+    msg = json.dumps({"action": "STATUS"}).encode("utf-8")
+    sock.sendto(msg, (RECEIVER_IP, RECEIVER_PORT))
     try:
-        msg = json.dumps({"action": "STATUS"}).encode("utf-8")
-        sock.sendto(msg, (RECEIVER_IP, RECEIVER_PORT))
         data, addr = sock.recvfrom(8192)
         return json.loads(data.decode("utf-8"))
     except socket.timeout:
         return None
-    except Exception as e:
-        print("[ERR STATUS]", e)
-        return None
-    finally:
-        sock.close()
 
 
 BOOT_GRACE_SEC = 30.0  # 백엔드 시작 후 이 시간 동안은 불안정 알람 억제
@@ -99,9 +136,24 @@ def status_thread():
     last_success_time = time.time()    # 마지막 성공 수신 시각
     unstable_alarm_fired = False       # 이 끊김 구간에서 불안정 알람 이미 발생했는가
     ever_succeeded = False             # 한 번이라도 STATUS 수신 성공했는가
+    status_sock = None                 # 재사용 소켓 (M-6)
 
-    while True:
-        resp = _try_status_once()
+    while not _shutdown.is_set():
+        try:
+            if status_sock is None:
+                status_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                status_sock.settimeout(1.0)
+            resp = _try_status_once(status_sock)
+        except Exception as e:
+            # 소켓 손상(타임아웃 외 예외) → 닫고 재생성, 이번 사이클은 실패로 처리
+            print("[ERR STATUS]", e)
+            if status_sock is not None:
+                try:
+                    status_sock.close()
+                except Exception:
+                    pass
+                status_sock = None
+            resp = None
 
         success = False
         if resp is not None:
@@ -193,12 +245,19 @@ def status_thread():
 
         time.sleep(REQ_INTERVAL_HB)
 
+    if status_sock is not None:
+        try:
+            status_sock.close()
+        except Exception:
+            pass
+
 
 # ─────────────────────────────────────────────────────────
 # 네비게이션 스레드
 # ─────────────────────────────────────────────────────────
 ARRIVAL_COOLDOWN = 1.5
-NAV_POLL_INTERVAL = 1.0
+NAV_POLL_INTERVAL = 1.0       # 자율주행 중 폴링 주기 (도착/hang 감지 민감도 유지)
+NAV_IDLE_POLL_INTERVAL = 5.0  # 비주행(대기) 시 폴링 주기 — 대기 로봇 상시 트래픽 완화 (C-1)
 NAV_RETRY_TIMEOUT = 30.0   # 전송 후 N초 내 이동 시작 안 하면 재전송
 NAV_HANG_TIMEOUT = 60.0    # 이동 시작 후 N초 내 도착 못 하면 hang 판정 → 현재 WP 재전송
 NAV_MAX_RETRIES = 3        # 최대 재전송 횟수 (ever_moved=False / 255 일시정지 / hang 합산)
@@ -231,7 +290,7 @@ def nav_thread():
 
     print(f"[LISTEN] 네비 Listener 시작 (via receiver.py {RECEIVER_IP}:{RECEIVER_PORT})")
 
-    while True:
+    while not _shutdown.is_set():
         arrived = False
         comm_failed = False   # 이번 사이클에서 NAV_STATUS 통신(송신/수신)이 실패했는가
 
@@ -286,7 +345,7 @@ def nav_thread():
             # stale 데이터 무시 (5초 이상 오래된 데이터)
             if nav_ts > 0 and (time.time() - nav_ts) > 5.0:
                 if is_nav_active():
-                    print(f"[NAV DEBUG] stale 데이터 무시 (age={time.time() - nav_ts:.1f}s)")
+                    _navdbg(f"[NAV DEBUG] stale 데이터 무시 (age={time.time() - nav_ts:.1f}s)")
                 time.sleep(NAV_POLL_INTERVAL)
                 continue
 
@@ -294,7 +353,7 @@ def nav_thread():
                 sent_time = get_nav_sent_time()
                 cooldown_ok = sent_time > 0 and (time.time() - sent_time) > ARRIVAL_COOLDOWN
                 elapsed = time.time() - sent_time if sent_time > 0 else 0
-                print(f"[NAV DEBUG] status={status}, last={last_status}, cooldown={cooldown_ok}, moved={ever_moved}, zero={zero_count}/{ARRIVAL_CONFIRM_COUNT}, elapsed={elapsed:.1f}s")
+                _navdbg(f"[NAV DEBUG] status={status}, last={last_status}, cooldown={cooldown_ok}, moved={ever_moved}, zero={zero_count}/{ARRIVAL_CONFIRM_COUNT}, elapsed={elapsed:.1f}s")
 
             if status is not None:
                 if last_status != status:
@@ -446,7 +505,7 @@ def nav_thread():
             comm_failed = True
             consecutive_timeouts += 1
             if is_nav_active():
-                print(f"[NAV DEBUG] NAV_STATUS 응답 타임아웃 ({consecutive_timeouts}회)")
+                _navdbg(f"[NAV DEBUG] NAV_STATUS 응답 타임아웃 ({consecutive_timeouts}회)")
             # NOS receiver 응답 불능 감지 — 임계값 도달 시 1회만 로그 기록 (alerts 발생 안 함)
             if consecutive_timeouts == RECEIVER_UNRESPONSIVE_THRESHOLD:
                 log_event("error", "receiver_unresponsive",
@@ -532,7 +591,10 @@ def nav_thread():
                 if get_active_schedule_id() is not None:
                     on_navigation_error(str(e))
 
-        time.sleep(NAV_POLL_INTERVAL)
+        # 적응형 폴링 주기 (C-1): 자율주행 중에는 1s로 민감하게, 대기 중에는 5s로
+        # 완화하여 대기 로봇에 대한 상시 NAV_STATUS 트래픽을 줄인다.
+        # 주행 시작 시 다음 사이클부터 즉시 1s로 복귀하므로 도착 감지에 영향 없다.
+        time.sleep(NAV_POLL_INTERVAL if is_nav_active() else NAV_IDLE_POLL_INTERVAL)
 
 
 # ─────────────────────────────────────────────────────────
