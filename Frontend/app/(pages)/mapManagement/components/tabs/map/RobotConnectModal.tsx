@@ -1,8 +1,11 @@
 "use client";
 
-import React from "react";
+import React, { useEffect, useRef, useState, useMemo, useCallback } from "react";
+import { RefreshCw, X } from "lucide-react";
 import styles from "../../../mapManagement.module.css";
+import modalStyles from "@/app/components/modal/Modal.module.css";
 import type { Robot } from "../../../types/map";
+import { apiFetch } from "@/app/lib/api";
 
 // 상단에 이름으로 표시할 연결 로봇 최대 개수 (초과분은 "외 N대"로 요약)
 const MAX_CONN_NAMES = 3;
@@ -22,6 +25,10 @@ type Props = {
   loading?: boolean;
 };
 
+type NetworkStatus = "Online" | "Offline";
+
+const POLL_INTERVAL_MS = 5000;
+
 export default function RobotConnectModal({
   isOpen,
   robots,
@@ -36,6 +43,80 @@ export default function RobotConnectModal({
   checking = false,
   loading = false,
 }: Props) {
+  const [statusMap, setStatusMap] = useState<Map<number, NetworkStatus>>(new Map());
+  const [statusLoading, setStatusLoading] = useState(false);
+  const [statusFetchFailed, setStatusFetchFailed] = useState(false);
+  const [onlyAvailable, setOnlyAvailable] = useState(false);
+
+  const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  const fetchStatus = useCallback(async (options?: { silent?: boolean }) => {
+    const silent = options?.silent === true;
+    if (!silent) setStatusLoading(true);
+    try {
+      const res = await apiFetch(`/robot/status`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data: { robot_id: number; network: string }[] = await res.json();
+      const next = new Map<number, NetworkStatus>();
+      for (const s of data) {
+        next.set(s.robot_id, s.network === "Online" ? "Online" : "Offline");
+      }
+      setStatusMap(next);
+      setStatusFetchFailed(false);
+    } catch (err) {
+      console.error("로봇 상태 조회 실패", err);
+      if (!silent) setStatusFetchFailed(true);
+    } finally {
+      if (!silent) setStatusLoading(false);
+    }
+  }, []);
+
+  const handleManualRefresh = useCallback(() => {
+    fetchStatus();
+  }, [fetchStatus]);
+
+  // 모달 오픈 시 즉시 1회 조회 + 5초 폴링(silent), 닫힐 때 정리
+  useEffect(() => {
+    if (!isOpen) {
+      if (pollTimerRef.current) {
+        clearInterval(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
+      return;
+    }
+    fetchStatus();
+    pollTimerRef.current = setInterval(() => fetchStatus({ silent: true }), POLL_INTERVAL_MS);
+    return () => {
+      if (pollTimerRef.current) {
+        clearInterval(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
+    };
+  }, [isOpen, fetchStatus]);
+
+  // 오프라인으로 확정된 로봇이 선택 상태면 자동 해제 (이미 연결된 로봇은 유지)
+  useEffect(() => {
+    if (statusMap.size === 0) return;
+    setSelectedConnectIds((prev) => {
+      const connectedIds = new Set(connectedRobots.map((r) => r.id));
+      const filtered = prev.filter((id) => {
+        if (connectedIds.has(id)) return true;
+        return statusMap.get(id) !== "Offline";
+      });
+      return filtered.length === prev.length ? prev : filtered;
+    });
+  }, [statusMap, connectedRobots, setSelectedConnectIds]);
+
+  const visibleRobots = useMemo(() => {
+    if (!onlyAvailable) return robots;
+    if (statusFetchFailed || statusMap.size === 0) return robots;
+    const connectedIds = new Set(connectedRobots.map((r) => r.id));
+    return robots.filter((r) => {
+      if (connectedIds.has(r.id)) return true;
+      return statusMap.get(r.id) === "Online";
+    });
+  }, [robots, onlyAvailable, statusMap, statusFetchFailed, connectedRobots]);
+
   if (!isOpen) return null;
 
   const isConnected = (id: number) => connectedRobots.some((r) => r.id === id);
@@ -53,8 +134,12 @@ export default function RobotConnectModal({
             <img src="/icon/robot_w.png" alt="" />
             <h2>로봇 연결</h2>
           </div>
-          <button className={styles.startCloseBtn} onClick={onClose}>
-            &times;
+          <button
+            className={styles.robotIconGhostBtn}
+            onClick={onClose}
+            aria-label="닫기"
+          >
+            <X size={22} strokeWidth={2} />
           </button>
         </div>
 
@@ -142,8 +227,11 @@ export default function RobotConnectModal({
           </div>
 
           <div className={styles.startSection}>
-            <div className={styles.startSectionTitle}>
-              <span>로봇 목록</span>
+            <div
+              className={styles.startSectionTitle}
+              style={{ fontSize: "var(--font-size-md)", minHeight: 32, alignItems: "center" }}
+            >
+              <span style={{ display: "inline-flex", alignItems: "center", height: 32 }}>로봇 목록</span>
               <div className={styles.startSectionLine} />
               <button
                 type="button"
@@ -162,6 +250,10 @@ export default function RobotConnectModal({
                 {selectedMap !== ""
                   ? "현재 맵을 사용 중인 로봇이 없습니다."
                   : "등록된 로봇이 없습니다."}
+              </div>
+            ) : visibleRobots.length === 0 ? (
+              <div className={styles.robotEmptyMsg}>
+                연결 가능한 로봇이 없습니다.
               </div>
             ) : (
               <div className={styles.robotList}>
@@ -221,12 +313,16 @@ export default function RobotConnectModal({
         </div>
 
         {/* 푸터 */}
-        <div className={styles.startFooter}>
+        <div className={styles.startFooter} style={{ borderTop: "none", gap: 10 }}>
           <button
-            className={styles.startFooterBtn + " " + styles.startBtnCancel}
+            className={`${modalStyles.btnItemCommon} ${modalStyles.btnBgRed}`}
             onClick={onClose}
+            style={{ width: 120, height: 40, gap: 8, marginRight: 0 }}
           >
-            닫기
+            <span className={modalStyles.btnIcon} style={{ width: 18, height: 16 }}>
+              <img src="/icon/close_btn.png" alt="cancel" />
+            </span>
+            <span>취소</span>
           </button>
         </div>
       </div>

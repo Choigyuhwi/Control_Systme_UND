@@ -1730,6 +1730,7 @@ export default function MapManagementPage() {
           onBizChange={handleBizChange}
           onFloorChange={handleFloorChange}
           onMapChange={setSelectedMap}
+          onClearModes={clearAllModes}
           onSaveAll={handleSaveAll}
           onOpenSyncModal={handleOpenSyncModal}
           onOpenImportModal={handleOpenImportModal}
