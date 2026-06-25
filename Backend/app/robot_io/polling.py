@@ -5,6 +5,7 @@ ASDU 프로토콜로 로봇에 직접 요청하지 않는다.
 """
 
 import json
+import math
 import os
 import socket
 import threading
@@ -39,11 +40,52 @@ def _navdbg(msg: str) -> None:
 # (데몬 스레드라 프로세스 종료 시 강제 회수되긴 하나, --reload/재구성 시
 #  좀비 루프가 남지 않도록 명시적 종료 경로를 둔다.)
 _shutdown = threading.Event()
+POSITION_JUMP_GUARD_M = 3.0
 
 
 def stop_polling_threads() -> None:
     """폴링 데몬 스레드 3개에 종료를 요청한다(main shutdown 훅에서 호출)."""
     _shutdown.set()
+
+
+def _is_navigating() -> bool:
+    try:
+        import app.navigation.send_move as nav_mod
+        return bool(nav_mod.is_navigating)
+    except Exception:
+        return False
+
+
+def _guard_untrusted_position_jump(robot_id: int, pos: dict) -> None:
+    """비주행 중 갑작스러운 큰 위치 점프는 localization 오인으로 보고 DB 저장을 보류한다."""
+    if runtime.is_initpose_pending(robot_id) or _is_navigating():
+        return
+    prev = runtime.get_position(robot_id) or {}
+    prev_ts = prev.get("timestamp", 0) or 0
+    if not prev_ts:
+        return
+    dx = float(pos.get("x", 0.0)) - float(prev.get("x", 0.0))
+    dy = float(pos.get("y", 0.0)) - float(prev.get("y", 0.0))
+    dist = math.hypot(dx, dy)
+    if dist < POSITION_JUMP_GUARD_M:
+        return
+
+    detail = (
+        f"비주행 중 위치가 {dist:.2f}m 급변하여 자동 위치 확정을 보류합니다. "
+        f"이전=({prev.get('x', 0.0):.2f}, {prev.get('y', 0.0):.2f}), "
+        f"보고=({pos.get('x', 0.0):.2f}, {pos.get('y', 0.0):.2f})"
+    )
+    runtime.set_initpose_pending(robot_id, True, "위치 급변 감지")
+    print(f"[AUTO-INITPOSE] robot {robot_id} 위치 급변 감지 — {detail}")
+    try:
+        log_event(
+            "error", "robot_initpose_manual_needed", "로봇 위치 확인 필요",
+            error_json=detail,
+            robot_id=get_robot_id(), robot_name=get_robot_name(),
+            business_id=get_robot_business_id(),
+        )
+    except Exception as e:
+        print(f"[AUTO-INITPOSE] 위치 급변 알림 로그 실패: {e}")
 
 
 # ─────────────────────────────────────────────────────────
@@ -70,7 +112,15 @@ def position_thread():
             if pos.get("timestamp", 0) > 0:
                 rid = runtime.get_robot_id_by_ip(ROBOT_IP)
                 if rid is not None:
+                    _guard_untrusted_position_jump(rid, pos)
                     runtime.update_position(rid, pos["x"], pos["y"], pos["yaw"])
+                    # 미확정(전원 on 직후) 동안 보고 위치 추이를 JSON 캡처(조사용)
+                    try:
+                        if runtime.is_initpose_pending(rid):
+                            from app.robot_control.poweron_capture import capture_poll_if_pending
+                            capture_poll_if_pending(rid, pos)
+                    except Exception:
+                        pass
 
         except socket.timeout:
             pass
@@ -100,10 +150,12 @@ def position_thread():
 # 상태 스레드
 # ─────────────────────────────────────────────────────────
 _was_online: dict[int, bool] = {}  # robot_id → 이전 온라인 상태
+_status_source_stale: dict[int, bool] = {}  # robot_id → receiver STATUS source timestamp stale 상태
 
 # 시간 기반 임계값 — 마지막 성공 시각으로부터 경과한 시간으로 판정
 UNSTABLE_ALARM_AFTER_SEC = 15.0   # 15초 이상 끊김 → 불안정 알람 (1회)
 OFFLINE_AFTER_SEC = 20.0          # 20초 이상 끊김 → 오프라인 확정
+STATUS_SOURCE_STALE_AFTER_SEC = 8.0  # receiver 캐시가 이보다 오래되면 로봇 heartbeat 실패로 간주
 
 
 def _try_status_once(sock: socket.socket) -> dict | None:
@@ -118,6 +170,15 @@ def _try_status_once(sock: socket.socket) -> dict | None:
         return json.loads(data.decode("utf-8"))
     except socket.timeout:
         return None
+
+
+def _source_timestamp(payload: dict | None) -> float:
+    if not payload:
+        return 0.0
+    try:
+        return float(payload.get("timestamp") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 BOOT_GRACE_SEC = 30.0  # 백엔드 시작 후 이 시간 동안은 불안정 알람 억제
@@ -165,6 +226,29 @@ def status_thread():
             # (battery가 아직 비어있을 수 있지만 네트워크는 살아있음).
             rid = runtime.get_robot_id_by_ip(ROBOT_IP)
             if rid is not None:
+                basic_ts = _source_timestamp(basic_status)
+                source_stale = (
+                    basic_ts > 0
+                    and (time.time() - basic_ts) >= STATUS_SOURCE_STALE_AFTER_SEC
+                )
+                if source_stale:
+                    if not _status_source_stale.get(rid, False):
+                        _status_source_stale[rid] = True
+                        print(
+                            f"[AUTO-INITPOSE] robot {rid} STATUS source stale "
+                            f"({time.time() - basic_ts:.1f}s) — 다음 fresh STATUS를 전원 on edge로 준비"
+                        )
+                        try:
+                            from app.robot_control.auto_init_pose import mark_offline
+                            mark_offline(rid)
+                        except Exception as e:
+                            print(f"[AUTO-INITPOSE] stale mark_offline 실패: {e}")
+                    resp = None
+                else:
+                    if _status_source_stale.pop(rid, False):
+                        print(f"[AUTO-INITPOSE] robot {rid} STATUS source fresh 복귀")
+
+            if resp is not None and rid is not None:
                 runtime.update_status(
                     rid, battery, time.time(),
                     charge_state=charge_state,

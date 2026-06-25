@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 import time
+import app.robot_io.runtime as runtime
 from app.robot_io.sender import send_nav_to_robot
 from app.database.database import SessionLocal, get_db
 from app.database.models import LocationInfo, WayInfo, UserInfo, RobotInfo
@@ -10,6 +11,19 @@ from app.auth.dependencies import get_current_user, require_permission
 
 
 move = APIRouter(prefix="/nav")
+
+# 위치 미초기화(자동 init_pose 수렴 실패) 동안 자율주행을 막을 때 쓰는 안내 메시지.
+INITPOSE_BLOCK_MSG = (
+    "로봇 위치 초기화가 필요합니다. '위치 재조정'으로 위치를 초기화한 후 다시 시도하세요."
+)
+
+
+def _initpose_blocked() -> bool:
+    """현재 로봇 위치가 미초기화(신뢰불가) 상태라 자율주행을 보류해야 하는지."""
+    try:
+        return runtime.is_initpose_pending(get_robot_id())
+    except Exception:
+        return False
 
 current_wp_index = 0
 waypoints_list = []
@@ -347,6 +361,10 @@ def start_path_navigation(way_name: str, loop: int = 1, auto_charge: bool = True
 
     global current_wp_index, waypoints_list, is_navigating, nav_loop_remaining, nav_loop_total, nav_loop_count, nav_loop_infinite, auto_return_to_charge
 
+    # 안전 가드: 위치 미초기화 동안 자율주행 보류 (엉뚱한 원점 기준 주행 방지)
+    if _initpose_blocked():
+        return {"status": "error", "msg": INITPOSE_BLOCK_MSG}
+
     db = SessionLocal()
     try:
         path = db.query(WayInfo).filter(WayInfo.WayName == way_name).first()
@@ -423,6 +441,10 @@ def move_to_place(place_id: int, db: Session = Depends(get_db), current_user: Us
 
     global current_wp_index, waypoints_list, is_navigating, auto_return_to_charge
 
+    # 안전 가드: 위치 미초기화 동안 자율주행 보류
+    if _initpose_blocked():
+        return {"status": "error", "msg": INITPOSE_BLOCK_MSG}
+
     place = db.query(LocationInfo).filter(LocationInfo.id == place_id).first()
 
     if not place:
@@ -460,6 +482,10 @@ def move_along_path(path_id: int, db: Session = Depends(get_db), current_user: U
     from app.robot_control.charge import prepare_undock_waypoints
 
     global current_wp_index, waypoints_list, is_navigating, auto_return_to_charge
+
+    # 안전 가드: 위치 미초기화 동안 자율주행 보류
+    if _initpose_blocked():
+        return {"status": "error", "msg": INITPOSE_BLOCK_MSG}
 
     path = db.query(WayInfo).filter(WayInfo.id == path_id).first()
     if not path:

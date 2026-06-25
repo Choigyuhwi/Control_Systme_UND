@@ -33,6 +33,9 @@ type Entry = {
   retryTimer: ReturnType<typeof setTimeout> | null;
   releaseTimer: ReturnType<typeof setTimeout> | null;
   abort: AbortController | null;
+  // MTX(MediaMTX) 서버 자체가 내려가 WHEP 요청이 네트워크 레벨로 실패한 상태.
+  // 이 경우 자동 재시도를 멈추고 사용자가 "재연결"을 누를 때만 다시 시도한다.
+  serverDown: boolean;
 };
 
 const registry = new Map<string, Entry>();
@@ -88,6 +91,8 @@ function teardown(entry: Entry) {
 }
 
 function scheduleRetry(entry: Entry) {
+  // MTX 서버가 내려간 것으로 판정됐으면 자동 재시도를 걸지 않는다.
+  if (entry.serverDown) { markServerDown(entry); return; }
   teardown(entry);
   entry.status = "error";
   notify(entry);
@@ -96,8 +101,18 @@ function scheduleRetry(entry: Entry) {
   }, RETRY_DELAY_MS);
 }
 
+// MTX 서버 도달 불가 → 재시도 타이머 없이 에러 상태로 정지.
+function markServerDown(entry: Entry) {
+  teardown(entry); // connectTimer/retryTimer 포함 모든 타이머 정리
+  entry.serverDown = true;
+  entry.status = "error";
+  notify(entry);
+}
+
 async function startConnection(entry: Entry) {
   teardown(entry);
+  // 새 연결 시도 — 지난 server-down 판정을 해제(수동 재연결 포함).
+  entry.serverDown = false;
   if (!entry.whepUrl) {
     entry.status = "error";
     notify(entry);
@@ -144,12 +159,23 @@ async function startConnection(entry: Entry) {
     await waitIceGathering(pc, ICE_GATHER_TIMEOUT_MS);
     if (entry.pc !== pc) return;
 
-    const res = await fetch(entry.whepUrl, {
-      method: "POST",
-      headers: { "Content-Type": "application/sdp" },
-      body: pc.localDescription?.sdp ?? "",
-      signal: entry.abort.signal,
-    });
+    let res: Response;
+    try {
+      res = await fetch(entry.whepUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/sdp" },
+        body: pc.localDescription?.sdp ?? "",
+        signal: entry.abort.signal,
+      });
+    } catch (err) {
+      if (entry.pc !== pc) return;
+      // abort에 의한 취소는 정상 흐름이므로 무시.
+      if ((err as Error)?.name === "AbortError") return;
+      // fetch 자체가 reject = MTX 서버에 도달 불가(연결 거부/서버 stop).
+      // HTTP 상태 에러(서버는 살아있음)와 달리 자동 재시도를 멈춘다.
+      markServerDown(entry);
+      return;
+    }
     if (!res.ok) throw new Error(`WHEP ${res.status}`);
 
     const answerSdp = await res.text();
@@ -162,6 +188,7 @@ async function startConnection(entry: Entry) {
     await pc.setRemoteDescription({ type: "answer", sdp: answerSdp });
   } catch {
     if (entry.pc !== pc) return;
+    // 서버는 응답했으나 SDP 교환/협상 실패 → 일시 장애로 보고 재시도.
     scheduleRetry(entry);
   }
 }
@@ -181,6 +208,7 @@ function acquire(whepUrl: string): Entry {
       retryTimer: null,
       releaseTimer: null,
       abort: null,
+      serverDown: false,
     };
     registry.set(whepUrl, entry);
     void startConnection(entry);

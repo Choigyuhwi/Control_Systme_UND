@@ -19,13 +19,14 @@ type Props = {
 
   onSaveAll: () => void;
   onOpenSyncModal: () => void;
-  onClearModes: () => void; // "위치재조정"
+  onOpenImportModal: () => void;
   onDeleteMap: () => void;
   onOpenRobotModal: () => void;
+  onOpenInitPoseModal: () => void;
 };
 
 /**
- * 맵 관리 화면 상단 툴바 — 사업장/층/영역 선택 + 저장/동기화/위치재조정/삭제 + 로봇 연결 버튼.
+ * 맵 관리 화면 상단 툴바 — 사업장/층/영역 선택 + 저장/동기화/맵 가져오기/삭제 + 로봇 연결 버튼.
  */
 export default function MapToolbar({
   businesses,
@@ -40,10 +41,13 @@ export default function MapToolbar({
   onMapChange,
   onSaveAll,
   onOpenSyncModal,
-  onClearModes,
+  onOpenImportModal,
   onDeleteMap,
   onOpenRobotModal,
+  onOpenInitPoseModal,
 }: Props) {
+  const hasConnectedRobot = connectedRobots.length > 0;
+
   return (
     <div className={styles.toolbar}>
       <span className={styles.toolbarLabel}>사업장:</span>
@@ -94,11 +98,23 @@ export default function MapToolbar({
         <button className={styles.toolbarBtn} onClick={onOpenSyncModal}>
           동기화
         </button>
-        <button className={styles.toolbarBtn} onClick={onClearModes}>
-          위치재조정
+        <button className={styles.toolbarBtn} onClick={onOpenImportModal}>
+          맵 가져오기
         </button>
         <button className={styles.toolbarBtn} onClick={onDeleteMap}>
           삭제
+        </button>
+        <button
+          className={styles.toolbarBtn}
+          onClick={onOpenInitPoseModal}
+          disabled={!hasConnectedRobot}
+          title={
+            hasConnectedRobot
+              ? "위치 재조정할 로봇을 선택합니다."
+              : "로봇을 먼저 연결해주세요."
+          }
+        >
+          위치 재조정
         </button>
       </div>
 

@@ -199,6 +199,18 @@ async def _tune_threadpool():
 
 @app.on_event("shutdown")
 def shutdown_event():
+    # 폴링/매핑 백그라운드 루프에 종료 신호 (M-9) — 좀비 루프 방지
+    try:
+        from app.robot_io.polling import stop_polling_threads
+        stop_polling_threads()
+    except Exception as e:
+        print(f"[SHUTDOWN] 폴링 종료 신호 실패: {e}")
+    try:
+        from app.map.ws_mapping import stop_polling as stop_mapping_polling
+        stop_mapping_polling()
+    except Exception as e:
+        print(f"[SHUTDOWN] 매핑 폴링 종료 실패: {e}")
+
     from app.robot_io.persistence import flush_all
     flush_all()
     from app.recording.manager import stop_all

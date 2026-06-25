@@ -30,6 +30,8 @@ ALERT_TRIGGER_RULES = {
     "remote_send_error":       ("Robot", "error"),
     "robot_error_code":        ("Robot", "error"),
     "thermal_temp_high":       ("Robot", "event"),  # 열화상에서 고온 객체 감지 (45°C+)
+    "robot_initpose_manual_needed": ("Robot", "error"),  # 자동 위치 초기화 실패 → 수동 재조정 필요 (확인창)
+    "robot_initpose_no_chargestation": ("Robot", "error"),  # 충전 중인데 충전소 미등록 (설정 미비)
 }
 
 # 로그 Action → 알림 제목 매핑
@@ -46,6 +48,9 @@ ACTION_TITLES = {
     "nav_poll_timeout":        "네비게이션 폴링 타임아웃",
     "position_recv_error":     "위치 수신 오류",
     "db_operation_error":      "데이터베이스 오류",
+    "robot_initpose_manual_needed": "위치 초기화 필요",
+    "robot_initpose_recovered":     "위치 초기화 복구",
+    "robot_initpose_no_chargestation": "충전소 미등록",
     # Schedule
     "nav_start":               "네비게이션 시작",
     "nav_arrival":             "웨이포인트 도착",
